@@ -37,6 +37,26 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Standalone `gungraun-runner run --config PATH` and `check --config PATH`
+  commands for versioned TOML binary benchmarks without a consumer Rust/Cargo
+  harness. They reuse existing Callgrind and native Linux perf execution,
+  profiles, summaries, and regression checks. Callgrind supports multiple
+  absolute event limits, percentage limits against explicit named baselines, and
+  typed cache/branch/bus simulation settings. Strict checks require limits and
+  complete current measurements for every declared case, rejecting missing
+  metrics or references. `run --save-baseline` explicitly captures references;
+  `check --baseline` always measures fresh execution. Existing `Ir` manifests
+  remain compatible; capture mode identifies uncapped cases explicitly.
+
+### Fixed
+
+- Preserve native profiler output when sanitization fails, so malformed output
+  remains available to diagnose the failed run.
+- Reject duplicate Callgrind process/part/thread output before renaming can
+  overwrite a measurement.
+
 ## [0.20.1] - 2026-11-28
 
 ### Changed
@@ -1040,7 +1060,7 @@ If not stated otherwise the changes below were introduced in [#263].
   compared like the other metrics in a vertical format. For example
 
     ```text
-    ======= DRD ===============================================================
+    ======= DRD ========================================================
     Errors:                           0|0               (No change)
     Contexts:                         0|0               (No change)
     Suppressed Errors:                0|0               (No change)

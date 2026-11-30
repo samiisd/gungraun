@@ -1,0 +1,33 @@
+schema_version = 1
+
+[defaults]
+program = "build/workload"
+cwd = "."
+expected_exit = 0
+
+[defaults.env]
+LC_ALL = "C"
+
+[defaults.callgrind]
+entry_point = "gungraun_example_region"
+# Gungraun already uses these fixed geometries; explicit values document the contract.
+i1 = "32768,8,64"
+d1 = "32768,8,64"
+ll = "8388608,16,64"
+
+# Demonstration caps only. Review measured counts for your own binary/toolchain.
+[[cases]]
+id = "Sum.32"
+args = ["32"]
+[cases.callgrind.hard_limits]
+Ir = 100_000
+EstimatedCycles = 150_000
+RamHits = 1_000
+
+[[cases]]
+id = "Sum.1000"
+args = ["1000"]
+[cases.callgrind.hard_limits]
+Ir = 100_000
+EstimatedCycles = 150_000
+RamHits = 1_000
