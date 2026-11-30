@@ -15,12 +15,11 @@ resolver = "3"
 [workspace.package]
 categories = ["development-tools::profiling", "development-tools::testing"]
 edition = "2024"
-homepage = "https://github.com/gungraun/gungraun"
 keywords = ["performance", "benchmark", "profiling", "valgrind", "callgrind"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/gungraun/gungraun"
 rust-version = "1.88.0"
-version = "0.20.0"
+version = "0.20.1"
 
 [workspace.dependencies]
 anyhow = { version = "1.0.46" }
@@ -50,9 +49,9 @@ inferno = { version = "0.12", default-features = false, features = [
   'multithreaded',
 ] }
 itertools = { version = "0.15" }
-jiff = { version = "0.2" }
+jiff = { version = "1" }
 log = { version = "0.4.21" }
-nix = { version = "0.31" }
+nix = { version = "0.32" }
 num_cpus = { version = "1" }
 once_cell = { version = "1" }
 os_str_bytes = { version = "7" }
@@ -61,24 +60,23 @@ polonius-the-crab = { version = "0.5" }
 predicates = { version = "3" }
 pretty_assertions = "1.1"
 proc-macro-error3 = "3.0.0"
-proc-macro2 = "1.0.91"
-quote = "1.0.35"
+proc-macro2 = "1.0.93"
+quote = "1.0.38"
 regex = { version = "1.12" }
-rstest = { version = ">=0.17, <0.28", default-features = false }
+rstest = { version = ">=0.17, <0.30", default-features = false }
 rustc_version = { version = "0.4" }
 sanitize-filename = { version = "0.6" }
 schemars = { version = "1.0.4" }
-serde = { version = "1.0.204", features = ["derive"] }
+serde = { version = "1.0.221", features = ["derive"] }
 serde_json = { version = "1.0.127" }
 serde_test = { version = "1.0.177" }
 serde_yaml = { version = "0.9" }
 serial_test = { version = "3" }
 shlex = { version = "2.0" }
-signal-hook = { version = "0.4" }
 simplematch = "0.3"
 statrs = { version = "0.18" }
 strum = { version = "0.28" }
-syn = { version = "3", features = ["full", "extra-traits"] }
+syn = { version = "3.0.3", features = ["full", "extra-traits"] }
 tempfile = { version = "3.10.0" }
 tera = { version = "2.1.0" }
 thiserror = { version = "2.0.3" }
@@ -142,6 +140,7 @@ pathbuf_init_then_push = "warn"
 precedence_bits = "warn"
 pub_without_shorthand = "warn"
 rc_mutex = "warn"
+redundant_else = "allow"
 redundant_clone = "warn"
 redundant_pub_crate = "warn"
 redundant_type_annotations = "warn"

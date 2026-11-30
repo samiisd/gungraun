@@ -8,8 +8,8 @@ use syn::parse::Parse;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, Expr, ExprPath, FnArg, Generics, Ident, ItemFn, MetaNameValue, Pat, PatType,
-    Signature, Token, Type, parse_quote, parse_quote_spanned, parse2,
+    Attribute, Expr, ExprPath, FnArg, GenericParam, Generics, Ident, ItemFn, MetaNameValue, Pat,
+    PatType, Signature, Token, Type, parse_quote, parse_quote_spanned, parse2,
 };
 
 use crate::common::{
@@ -269,9 +269,10 @@ impl Bench {
 
         let input_types = callee.input_types();
         let single_input_type = callee.single_input_type();
+
         let (bench_func_call, shim_func_call) =
             self.consts
-                .to_function_calls(&self.generics, callee_ident, Some(bench_id));
+                .to_function_calls(&self.generics, callee_ident, bench_id);
 
         let perf_renderer = PerfRenderer {
             has_generics: !self.generics.params.is_empty(),
@@ -297,14 +298,14 @@ impl Bench {
                     iter.render_as_code(&self.setup, &elem_ident, single_input_type.as_ref());
 
                 let call_bench_func = quote_spanned! { callee_ident.span() =>
-                    std::hint::black_box(
+                    ::std::hint::black_box(
                         #bench_wrapper_mod::#bench_func_call(#(#pats),*)
                     )
                 };
 
                 let shim_call = perf_renderer.render_shim_call(&quote!(#elem_ident));
                 let call_shim_func = self.teardown.render_as_code(quote_spanned! {
-                    bench_id.span() => std::hint::black_box(#shim_call)
+                    bench_id.span() => ::std::hint::black_box(#shim_call)
                 });
 
                 let run_perf_dynamic = perf_renderer.render_iter_batch(iter, None);
@@ -383,9 +384,9 @@ impl Bench {
                         self.teardown.render_as_code(quote_spanned! {
                             bench_id.span() => {
                                 #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
-                                let __setup: #input_type = #inner_without_black_box;
-                                let __setup = std::hint::black_box(__setup);
-                                std::hint::black_box(#shim_call)
+                                let __setup_input: #input_type = #inner_without_black_box;
+                                let __setup = ::std::hint::black_box(__setup_input);
+                                ::std::hint::black_box(#shim_call)
                             }
                         })
                     } else {
@@ -393,7 +394,7 @@ impl Bench {
                             bench_id.span() => {
                                 #[allow(clippy::let_unit_value)]
                                 let __setup = #inner;
-                                std::hint::black_box(#shim_call)
+                                ::std::hint::black_box(#shim_call)
                             }
                         })
                     }
@@ -409,18 +410,18 @@ impl Bench {
                             #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                             let (#(#arg_idents),*,): #tuple_ty = (#inner,);
 
-                            std::hint::black_box(#shim_call)
+                            ::std::hint::black_box(#shim_call)
                         }})
                 } else {
                     let shim_call = perf_renderer.render_shim_call(&quote!(#inner));
                     self.teardown
                         .render_as_code(quote_spanned! { bench_id.span() =>
-                            std::hint::black_box(#shim_call)
+                            ::std::hint::black_box(#shim_call)
                         })
                 };
 
                 let call_bench_func = quote_spanned! { callee_ident.span() =>
-                        std::hint::black_box(
+                        ::std::hint::black_box(
                             #bench_wrapper_mod::#bench_func_call(#(#pats),*)
                         )
                 };
@@ -661,6 +662,55 @@ impl Callee<'_> {
     }
 }
 
+impl Consts {
+    /// Returns the benchmark and shim call targets, in that order.
+    ///
+    /// Each target contains the function name and any generic arguments, but no call arguments.
+    /// With no `consts` values, both targets are bare identifiers so Rust can infer the generics.
+    ///
+    /// With `consts = (8)` and generics `'a, const N: usize, T`, the targets look like
+    /// `bench::<{ N }, T>` and `shim::<8, _>`. Both omit lifetime arguments, and braces
+    /// disambiguate `N` from a type.
+    ///
+    /// Library benchmarks call the benchmark function through a generic shim. In
+    /// [#807](https://github.com/gungraun/gungraun/issues/807), applying `consts` inside the shim
+    /// caused `E0308`: the shim still held an `&[T; N]`, but `bench::<8, _>` expected an
+    /// `&[T; 8]`. The shim therefore forwards its own generics, and the shared helper applies
+    /// the const expressions only at the shim call site.
+    ///
+    /// If a nonempty `consts` list is missing a value for a const parameter, expansion aborts.
+    fn to_function_calls(
+        &self,
+        generics: &Generics,
+        callee_ident: &Ident,
+        shim_ident: &Ident,
+    ) -> (TokenStream, TokenStream) {
+        let bench_func_call = if self.is_empty() {
+            quote! { #callee_ident }
+        } else {
+            let generic_args = generics
+                .params
+                .iter()
+                .filter_map(|param| match param {
+                    GenericParam::Lifetime(_) => None,
+                    GenericParam::Type(type_param) => Some(type_param.ident.to_token_stream()),
+                    GenericParam::Const(const_param) => {
+                        let ident = &const_param.ident;
+                        Some(quote! { { #ident } })
+                    }
+                })
+                .collect::<Vec<TokenStream>>();
+
+            quote_spanned! { callee_ident.span() =>
+                #callee_ident::<#(#generic_args),*>
+            }
+        };
+
+        let (shim_func_call, _) = self.0.to_function_calls(generics, shim_ident, None);
+        (bench_func_call, shim_func_call)
+    }
+}
+
 impl From<common::Consts> for Consts {
     fn from(value: common::Consts) -> Self {
         Self(value)
@@ -882,12 +932,12 @@ impl LibraryBenchmark {
             // If possible add the input type for better error messages
             if let Some(input_type) = single_input_type.as_ref() {
                 let shim_call =
-                    perf_renderer.render_shim_call(&quote!(std::hint::black_box(__setup)));
+                    perf_renderer.render_shim_call(&quote!(::std::hint::black_box(__setup)));
                 self.teardown.render_as_code(quote_spanned! {
                     self.setup.expr().span() => {
                         #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                         let __setup: #input_type = #inner_without_black_box;
-                        std::hint::black_box(
+                        ::std::hint::black_box(
                             #shim_call
                         )
                     }
@@ -898,7 +948,7 @@ impl LibraryBenchmark {
                     self.setup.expr().span() => {
                         #[allow(clippy::let_unit_value)]
                         let __setup = #inner;
-                        std::hint::black_box(#shim_call)
+                        ::std::hint::black_box(#shim_call)
                     }
                 })
             }
@@ -906,13 +956,13 @@ impl LibraryBenchmark {
             let shim_call = perf_renderer.render_shim_call(&inner);
             self.teardown.render_as_code(quote_spanned! {
                 inner.span() =>
-                    std::hint::black_box(#shim_call)
+                ::std::hint::black_box(#shim_call)
             })
         };
 
         let (shim_func, pats) = callee.to_caller_signature(&elem_ident, &wrapper_ident);
         let call_bench_func = quote_spanned! { callee_ident.span() =>
-                std::hint::black_box(
+                ::std::hint::black_box(
                     #bench_wrapper_mod::#callee_ident(#(#pats),*)
                 )
         };
@@ -1195,7 +1245,7 @@ impl PerfRenderer<'_> {
                 quote_spanned! { self.setup.expr().span() => {
                     #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                     let __setup: #input_type = #inner_without_black_box;
-                    (std::hint::black_box(__setup),)
+                    (::std::hint::black_box(__setup),)
                 }}
             } else {
                 quote_spanned! { self.setup.expr().span() => (#inner,) }
@@ -1205,21 +1255,24 @@ impl PerfRenderer<'_> {
 
             (
                 setup_stmt,
-                quote! { |(__input,)| std::hint::black_box(#shim_call) },
+                quote! { |(__input,)| ::std::hint::black_box(#shim_call) },
             )
         } else {
             match args.len() {
                 0 => {
                     let shim_call = self.render_shim_call(&TokenStream::new());
 
-                    (quote! {}, quote! { |()| std::hint::black_box(#shim_call) })
+                    (
+                        quote! {},
+                        quote! { |()| ::std::hint::black_box(#shim_call) },
+                    )
                 }
                 1 => {
                     let shim_call = self.render_shim_call(&quote!(__input));
 
                     (
                         quote_spanned! { args.span() => (#inner,) },
-                        quote! { |(__input,)| std::hint::black_box(#shim_call) },
+                        quote! { |(__input,)| ::std::hint::black_box(#shim_call) },
                     )
                 }
                 len => {
@@ -1233,7 +1286,7 @@ impl PerfRenderer<'_> {
                         quote! {
                             |__input| {
                                 let (#(#input_idents),*) = __input;
-                                std::hint::black_box(#shim_call)
+                                ::std::hint::black_box(#shim_call)
                             }
                         },
                     )
@@ -1259,8 +1312,8 @@ impl PerfRenderer<'_> {
     ///
     /// ```rust,ignore
     /// // Setup present with one input: type-check setup early, then pass its value to the shim.
-    /// let __setup: Input = setup_expression;
-    /// let __setup = std::hint::black_box(__setup);
+    /// let __setup_input: Input = setup_expression;
+    /// let __setup = std::hint::black_box(__setup_input);
     /// let __work = std::hint::black_box(shim(__setup));
     ///
     /// // No setup, zero arguments: call the shim without an input.
@@ -1286,8 +1339,8 @@ impl PerfRenderer<'_> {
             let setup_stmt = if let Some(input_type) = self.single_input_type {
                 quote_spanned! { self.setup.expr().span() =>
                     #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
-                    let __setup: #input_type  = #inner_without_black_box;
-                    let __setup = std::hint::black_box(__setup);
+                    let __setup_input: #input_type = #inner_without_black_box;
+                    let __setup = ::std::hint::black_box(__setup_input);
                 }
             } else {
                 quote_spanned! { self.setup.expr().span() =>
@@ -1297,13 +1350,13 @@ impl PerfRenderer<'_> {
             };
 
             let shim_call = self.render_shim_call(&quote!(__setup));
-            (setup_stmt, quote! { std::hint::black_box(#shim_call) })
+            (setup_stmt, quote! { ::std::hint::black_box(#shim_call) })
         } else {
             match args.len() {
                 0 => {
                     let shim_call = self.render_shim_call(&TokenStream::new());
 
-                    (quote! {}, quote! { std::hint::black_box(#shim_call) })
+                    (quote! {}, quote! { ::std::hint::black_box(#shim_call) })
                 }
                 1 => {
                     let setup_stmt = if let Some(input_type) = self.single_input_type {
@@ -1319,7 +1372,7 @@ impl PerfRenderer<'_> {
                     };
 
                     let shim_call = self.render_shim_call(&quote!(__arg));
-                    (setup_stmt, quote! { std::hint::black_box(#shim_call) })
+                    (setup_stmt, quote! { ::std::hint::black_box(#shim_call) })
                 }
                 len => {
                     let input_idents = (0..len)
@@ -1340,7 +1393,7 @@ impl PerfRenderer<'_> {
                     };
                     let shim_call = self.render_shim_call(&quote!(#(#input_idents),*));
 
-                    (setup_stmt, quote! { std::hint::black_box(#shim_call) })
+                    (setup_stmt, quote! { ::std::hint::black_box(#shim_call) })
                 }
             }
         };
@@ -1395,7 +1448,7 @@ impl PerfRenderer<'_> {
                 quote_spanned! { self.setup.expr().span() => {
                     #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                     let __setup: #input_type = #inner_without_black_box;
-                    (std::hint::black_box(__setup),)
+                    (::std::hint::black_box(__setup),)
                 }}
             } else {
                 quote_spanned! { self.setup.expr().span() => (#inner,) }
@@ -1404,19 +1457,19 @@ impl PerfRenderer<'_> {
             (
                 setup_stmt,
                 quote! {
-                    |(__input,)| { let _ = std::hint::black_box(__input); }
+                    |(__input,)| { let _ = ::std::hint::black_box(__input); }
                 },
             )
         } else {
             match args.len() {
                 0 => (
                     quote! {},
-                    quote! { |()| { let _ = std::hint::black_box(42); } },
+                    quote! { |()| { let _ = ::std::hint::black_box(42); } },
                 ),
                 1 => (
                     quote_spanned! { args.span() => (#inner,) },
                     quote! {
-                        |(__input,)| { let _ = std::hint::black_box(__input); }
+                        |(__input,)| { let _ = ::std::hint::black_box(__input); }
                     },
                 ),
                 len => {
@@ -1429,7 +1482,7 @@ impl PerfRenderer<'_> {
                         quote! {
                             |__input| {
                                 let (#(#input_idents),*) = __input;
-                                let _ = std::hint::black_box((#(#input_idents),*));
+                                let _ = ::std::hint::black_box((#(#input_idents),*));
                             }
                         },
                     )
@@ -1465,14 +1518,14 @@ impl PerfRenderer<'_> {
             quote_spanned! { setup_span => {
                 #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                 let __setup: #input_type = #setup_expr;
-                (std::hint::black_box(__setup),)
+                (::std::hint::black_box(__setup),)
             }}
         } else {
             quote_spanned! { setup_span => (#setup_expr,) }
         };
 
         let shim_call = self.render_shim_call(&quote!(__input));
-        let work = quote! { |(__input,)| std::hint::black_box(#shim_call) };
+        let work = quote! { |(__input,)| ::std::hint::black_box(#shim_call) };
 
         self.render_batch(&setup, setup_output, &work, count_ident)
     }
@@ -1501,11 +1554,11 @@ impl PerfRenderer<'_> {
             quote_spanned! { setup_span => {
                 #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                 let __setup: #input_type = #setup_expr;
-                std::hint::black_box(__setup)
+                ::std::hint::black_box(__setup)
             }}
         } else {
             quote_spanned! { setup_span =>
-                std::hint::black_box(#setup_expr)
+                ::std::hint::black_box(#setup_expr)
             }
         };
 
@@ -1514,7 +1567,7 @@ impl PerfRenderer<'_> {
             let __setup = #setup;
         };
         let shim_call = self.render_shim_call(&quote!(__setup));
-        let work = quote! { std::hint::black_box(#shim_call) };
+        let work = quote! { ::std::hint::black_box(#shim_call) };
 
         self.render_once(&setup, &work)
     }
@@ -1545,14 +1598,14 @@ impl PerfRenderer<'_> {
             quote_spanned! { setup_span => {
                 #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
                 let __setup: #input_type = #setup_expr;
-                (std::hint::black_box(__setup),)
+                (::std::hint::black_box(__setup),)
             }}
         } else {
             quote_spanned! { setup_span => (#setup_expr,) }
         };
 
         let work = quote! {
-            |(__input,)| { let _ = std::hint::black_box(__input); }
+            |(__input,)| { let _ = ::std::hint::black_box(__input); }
         };
 
         Self::render_overhead_batch(&setup, setup_output, &work, repetitions_ident)
@@ -1594,8 +1647,8 @@ impl PerfRenderer<'_> {
             let setup_stmt = if let Some(input_type) = self.single_input_type {
                 quote_spanned! { self.setup.expr().span() => {
                     #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
-                    let __setup: #input_type = #inner_without_black_box;
-                    let __setup = (std::hint::black_box(__setup),);
+                    let __setup_input: #input_type = #inner_without_black_box;
+                    let __setup = (::std::hint::black_box(__setup_input),);
                     __setup
                 }}
             } else {
@@ -1606,12 +1659,15 @@ impl PerfRenderer<'_> {
 
             (
                 setup_stmt,
-                quote! { |(__input,)| std::hint::black_box(#shim_call) },
+                quote! { |(__input,)| ::std::hint::black_box(#shim_call) },
             )
         } else {
             let shim_call = self.render_shim_call(&TokenStream::new());
 
-            (quote! {}, quote! { |()| std::hint::black_box(#shim_call) })
+            (
+                quote! {},
+                quote! { |()| ::std::hint::black_box(#shim_call) },
+            )
         };
 
         self.render_batch(&setup, setup_output, &work, count_ident)
@@ -1622,8 +1678,8 @@ impl PerfRenderer<'_> {
     /// Schematic generated code:
     ///
     /// ```rust,ignore
-    /// let __setup: Input = standalone_setup();
-    /// let __setup = std::hint::black_box(__setup);
+    /// let __setup_input: Input = standalone_setup();
+    /// let __setup = std::hint::black_box(__setup_input);
     /// let __work = std::hint::black_box(shim(__setup));
     /// ```
     ///
@@ -1637,8 +1693,8 @@ impl PerfRenderer<'_> {
             let setup_stmt = if let Some(input_type) = self.single_input_type {
                 quote_spanned! { self.setup.expr().span() =>
                     #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
-                    let __setup: #input_type = #inner_without_black_box;
-                    let __setup = std::hint::black_box(__setup);
+                    let __setup_input: #input_type = #inner_without_black_box;
+                    let __setup = ::std::hint::black_box(__setup_input);
                 }
             } else {
                 quote_spanned! { self.setup.expr().span() =>
@@ -1649,11 +1705,11 @@ impl PerfRenderer<'_> {
 
             let shim_call = self.render_shim_call(&quote!(__setup));
 
-            (setup_stmt, quote! { std::hint::black_box(#shim_call) })
+            (setup_stmt, quote! { ::std::hint::black_box(#shim_call) })
         } else {
             let shim_call = self.render_shim_call(&TokenStream::new());
 
-            (quote! {}, quote! { std::hint::black_box(#shim_call) })
+            (quote! {}, quote! { ::std::hint::black_box(#shim_call) })
         };
 
         self.render_once(&setup_stmt, &work_call)
@@ -1682,8 +1738,8 @@ impl PerfRenderer<'_> {
             let setup_stmt = if let Some(input_type) = self.single_input_type {
                 quote_spanned! { self.setup.expr().span() => {
                     #[allow(clippy::redundant_type_annotations, clippy::let_unit_value)]
-                    let __setup: #input_type = #inner_without_black_box;
-                    let __setup = (std::hint::black_box(__setup),);
+                    let __setup_input: #input_type = #inner_without_black_box;
+                    let __setup = (::std::hint::black_box(__setup_input),);
                     __setup
                 }}
             } else {
@@ -1693,13 +1749,13 @@ impl PerfRenderer<'_> {
             (
                 setup_stmt,
                 quote! {
-                    |(__input,)| { let _ = std::hint::black_box(__input); }
+                    |(__input,)| { let _ = ::std::hint::black_box(__input); }
                 },
             )
         } else {
             (
                 quote! {},
-                quote! { |()| { let _ = std::hint::black_box(42); } },
+                quote! { |()| { let _ = ::std::hint::black_box(42); } },
             )
         };
 
@@ -1804,7 +1860,7 @@ impl PerfRenderer<'_> {
                 };
 
                 quote_spanned! { teardown.span() => |__result #type_annotation| {
-                        let _ = std::hint::black_box(#teardown(__result));
+                        let _ = ::std::hint::black_box(#teardown(__result));
                     }
                 }
             } else {
@@ -1918,7 +1974,7 @@ impl PerfRenderer<'_> {
     fn render_once(&self, setup: &TokenStream, work: &TokenStream) -> TokenStream {
         let after_perf = if let Some(teardown) = self.teardown.0.0.as_ref() {
             quote_spanned! { teardown.span() =>
-                let _ = std::hint::black_box(#teardown(__result));
+                let _ = ::std::hint::black_box(#teardown(__result));
             }
         } else {
             quote! { let _ = __result; }
@@ -1953,7 +2009,7 @@ impl Setup {
 
     fn render_as_code(&self, args: &Args) -> TokenStream {
         if let Some(setup) = &self.deref().0 {
-            quote_spanned! { setup.span() => std::hint::black_box(#setup(#args)) }
+            quote_spanned! { setup.span() => ::std::hint::black_box(#setup(#args)) }
         } else {
             quote_spanned! { args.span() => #args }
         }
@@ -1973,7 +2029,7 @@ impl Teardown {
         if let Some(teardown) = &self.deref().0 {
             quote_spanned! { teardown.span() => {
                     let __result = #tokens;
-                    std::hint::black_box(#teardown(__result))
+                    ::std::hint::black_box(#teardown(__result))
                 }
             }
         } else {

@@ -156,6 +156,7 @@ Ldmw
 libc
 libclang
 libtest
+libyaml
 linkcheck
 lldmissrate
 llhitrate
@@ -429,3 +430,7 @@ tera
 subschema
 reemitted
 nickbabcock
+callchains
+evlist
+Stringlet
+rlibs

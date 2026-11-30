@@ -9,13 +9,13 @@ To start with Gungraun, add the following to your `Cargo.toml` file:
 
 ```toml
 [dev-dependencies]
-gungraun = "0.20.0"
+gungraun = "0.20.1"
 ```
 
 or run
 
 ```bash
-cargo add --dev gungraun@0.20.0
+cargo add --dev gungraun@0.20.1
 ```
 
 See [Benchmarking Best Practices](../best_practices.md) for a more comprehensive
@@ -36,7 +36,7 @@ using a future pinned prebuilt release containing the feature.
 ### From Source
 
 ```shell
-cargo install --version 0.20.0 gungraun-runner
+cargo install --version 0.20.1 gungraun-runner
 ```
 
 There's also the possibility to install the binary somewhere else and point the
@@ -44,7 +44,7 @@ There's also the possibility to install the binary somewhere else and point the
 `gungraun-runner` binary like so:
 
 ```shell
-cargo install --version 0.20.0 --root /tmp gungraun-runner
+cargo install --version 0.20.1 --root /tmp gungraun-runner
 GUNGRAUN_RUNNER=/tmp/bin/gungraun-runner cargo bench --bench my-bench
 ```
 
@@ -54,7 +54,7 @@ The `gungraun-runner` binary is [pre-built] for most platforms supported by
 Valgrind and easily installable with [binstall]
 
 ```shell
-cargo binstall gungraun-runner@0.20.0
+cargo binstall gungraun-runner@0.20.1
 ```
 
 ## Updating
@@ -68,6 +68,6 @@ error.
 For CI installation, see [CI Installation](./ci.md).
 
 [binstall]: https://github.com/cargo-bins/cargo-binstall
-[pre-built]: https://github.com/gungraun/gungraun/releases/tag/v0.20.0
+[pre-built]: https://github.com/gungraun/gungraun/releases/tag/v0.20.1
 [standalone binary benchmark frontend]:
     ../benchmarks/binary_benchmarks/standalone.md

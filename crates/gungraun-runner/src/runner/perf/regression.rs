@@ -220,7 +220,7 @@ impl RegressionConfig<PerfMetric, StatisticalMetric<PerfStats>> for PerfRegressi
                 regressions.push(RegressionMetrics::Hard(
                     metric.clone(),
                     Some(display),
-                    result_unit.clone(),
+                    result_unit,
                     new_cost.value,
                     new_cost.value - *limit,
                     *limit,
@@ -418,7 +418,7 @@ mod tests {
             StatisticalMetric::with_default_stats(2000, Unit::Bytes),
         );
 
-        assert!(config.check(&summary).is_empty());
+        assert_eq!(config.check(&summary).len(), 0);
     }
 
     #[test]

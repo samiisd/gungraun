@@ -11,22 +11,20 @@ Idiomatic Rust bindings for Valgrind client requests, with zero-indirection \
 execution and zero-cost fallback
 """
 edition.workspace = true
-homepage.workspace = true
 keywords = ["valgrind", "bindings", "client-requests", "no_std", "callgrind"]
 license.workspace = true
 name = "valgrind-requests"
 repository.workspace = true
 rust-version.workspace = true
-version = "1.2.0"
+version = "1.3.0"
 
 [features]
-act = ["stubs"]
+act = ["stubs", "dep:cc"]
 alloc = []
 default = ["act", "std"]
 std = ["alloc"]
 stubs = [
   "dep:bindgen",
-  "dep:cc",
   "dep:cfg-if",
   "dep:cty",
   "dep:gungraun-common",
