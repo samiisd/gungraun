@@ -294,7 +294,7 @@ impl Metadata {
         })
     }
 
-    /// Creates metadata for a native standalone Callgrind run without consulting Cargo.
+    /// Creates metadata for a standalone profiler run without consulting Cargo.
     ///
     /// Both directories are supplied by the manifest front end. Cargo's environment variables do
     /// not alter their location or append a package name, and the run always collects metrics.
@@ -313,7 +313,7 @@ impl Metadata {
             perf_exec_mode: Arc::new(OnceLock::new()),
             project_root,
             supported_tools: SupportedTools {
-                perf: false,
+                perf: cfg!(target_os = "linux"),
                 valgrind: true,
             },
             target_dir,
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(metadata.target_dir, output);
         assert!(!metadata.is_test_mode());
         assert!(metadata.supported_tools.valgrind);
-        assert!(!metadata.supported_tools.perf);
+        assert_eq!(metadata.supported_tools.perf, cfg!(target_os = "linux"));
         assert!(metadata.aslr_wrapper.is_none());
         assert!(metadata.valgrind_exec_mode.get().is_none());
         assert!(metadata.perf_exec_mode.get().is_none());

@@ -5,6 +5,8 @@
 
 // spell-checker: ignore nprogramm programm
 
+mod tool;
+
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -12,22 +14,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use self::tool::{Backend, Callgrind, Perf};
 use crate::api::{
     BinaryBenchmark, BinaryBenchmarkBench, BinaryBenchmarkConfig, BinaryBenchmarkGroup,
-    BinaryBenchmarkGroups, CallgrindRegressionConfig, Command, CommandKind, EntryPoint, EventKind,
-    ExitWith, Limit, Sandbox, Tool, ToolRegressionConfig, ToolSpec, ToolSpecs,
+    BinaryBenchmarkGroups, Command, CommandKind, ExitWith, Sandbox, Tool, ToolRegressionConfig,
+    ToolSpecs,
 };
 use crate::error::Error;
 
 pub(super) const GROUP_ID: &str = "cases";
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Callgrind {
-    entry_point: Option<String>,
-    #[serde(default)]
-    hard_limits: HardLimits,
-}
 
 /// A case duplicates the settings fields to reject unknown keys at every table level. Combining
 /// `serde(flatten)` and `deny_unknown_fields` would not provide that guarantee.
@@ -42,6 +37,8 @@ struct Case {
     env: BTreeMap<String, String>,
     expected_exit: Option<i32>,
     id: String,
+    #[serde(default)]
+    perf: Perf,
     program: Option<String>,
 }
 
@@ -53,13 +50,8 @@ struct Document {
     defaults: Settings,
     output_dir: Option<String>,
     schema_version: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HardLimits {
-    #[serde(rename = "Ir")]
-    ir: Option<u64>,
+    #[serde(default)]
+    tool: Backend,
 }
 
 /// Validated standalone configuration and its equivalent runner input.
@@ -68,8 +60,10 @@ pub(super) struct Manifest {
     pub case_ids: Vec<String>,
     pub groups: BinaryBenchmarkGroups,
     pub output_dir: PathBuf,
+    pub requirements: BTreeMap<String, ToolRegressionConfig>,
     pub root: PathBuf,
     pub source: PathBuf,
+    pub tool: Tool,
     pub uncapped: Vec<String>,
 }
 
@@ -83,6 +77,8 @@ struct Settings {
     #[serde(default)]
     env: BTreeMap<String, String>,
     expected_exit: Option<i32>,
+    #[serde(default)]
+    perf: Perf,
     program: Option<String>,
 }
 
@@ -96,6 +92,7 @@ impl Case {
                 cwd: self.cwd,
                 env: self.env,
                 expected_exit: self.expected_exit,
+                perf: self.perf,
                 program: self.program,
             },
         )
@@ -113,27 +110,16 @@ impl Settings {
         env.extend(self.env);
         self.env = env;
 
-        // Merge nested fields independently: a per-case cap must preserve an inherited boundary.
-        self.callgrind.entry_point = self
-            .callgrind
-            .entry_point
-            .or_else(|| defaults.callgrind.entry_point.clone());
-        self.callgrind.hard_limits.ir = self
-            .callgrind
-            .hard_limits
-            .ir
-            .or(defaults.callgrind.hard_limits.ir);
+        // Merge every nested field, including each metric's limit, independently.
+        self.callgrind = self.callgrind.inherit(&defaults.callgrind);
+        self.perf = self.perf.inherit(&defaults.perf);
         self
     }
 
-    fn validate(&self, source: &Path, scope: &str) -> Result<(), Error> {
+    fn validate(&self, source: &Path, scope: &str, tool: Tool) -> Result<(), Error> {
         for (name, value) in [
             ("program", self.program.as_deref()),
             ("cwd", self.cwd.as_deref()),
-            (
-                "callgrind.entry_point",
-                self.callgrind.entry_point.as_deref(),
-            ),
         ] {
             if let Some(value) = value {
                 validate_nonempty(source, &format!("{scope}.{name}"), value)?;
@@ -148,12 +134,29 @@ impl Settings {
                 format!("{scope}.expected_exit must be an integer between 0 and 255"),
             ));
         }
-        if self.callgrind.hard_limits.ir == Some(0) {
-            return Err(manifest_error(
-                source,
-                format!("{scope}.callgrind.hard_limits.Ir must be greater than zero"),
-            ));
+        match tool {
+            Tool::Callgrind if self.perf != Perf::default() => {
+                return Err(manifest_error(
+                    source,
+                    format!(
+                        "{scope}.perf requires tool = 'perf'; inactive tool settings are not \
+                         ignored"
+                    ),
+                ));
+            }
+            Tool::Perf if self.callgrind != Callgrind::default() => {
+                return Err(manifest_error(
+                    source,
+                    format!(
+                        "{scope}.callgrind requires tool = 'callgrind'; perf cannot use a \
+                         Callgrind entry point"
+                    ),
+                ));
+            }
+            _ => {}
         }
+        self.callgrind.validate(source, scope)?;
+        self.perf.validate(source, scope)?;
         for arg in self.args.iter().flatten() {
             if arg.contains('\0') {
                 return Err(manifest_error(
@@ -206,7 +209,8 @@ pub(super) fn load(path: &Path, strict: bool) -> Result<Manifest, Error> {
     if document.cases.is_empty() {
         return Err(manifest_error(&source, "at least one case is required"));
     }
-    document.defaults.validate(&source, "defaults")?;
+    let tool = Tool::from(document.tool);
+    document.defaults.validate(&source, "defaults", tool)?;
     let output_dir = if let Some(output_dir) = document.output_dir {
         validate_nonempty(&source, "output_dir", &output_dir)?;
         root.join(output_dir)
@@ -218,6 +222,7 @@ pub(super) fn load(path: &Path, strict: bool) -> Result<Manifest, Error> {
     let mut case_ids = Vec::with_capacity(document.cases.len());
     let mut benches = Vec::with_capacity(document.cases.len());
     let mut uncapped = Vec::new();
+    let mut requirements = BTreeMap::new();
     for case in document.cases {
         let (id, settings) = case.into_settings();
         validate_id(&source, &id)?;
@@ -228,42 +233,43 @@ pub(super) fn load(path: &Path, strict: bool) -> Result<Manifest, Error> {
             ));
         }
         let scope = format!("case '{id}'");
-        settings.validate(&source, &scope)?;
+        settings.validate(&source, &scope, tool)?;
         let settings = settings.inherit(&document.defaults);
-        let ir = settings.callgrind.hard_limits.ir;
-        if ir.is_none() {
+        let spec = match tool {
+            Tool::Callgrind => settings.callgrind.tool_spec(&source, &scope)?,
+            Tool::Perf => settings.perf.tool_spec(&source, &scope)?,
+            _ => unreachable!("the standalone schema only permits Callgrind or perf"),
+        };
+        let regression = spec
+            .regression_config
+            .as_ref()
+            .expect("a standalone tool has explicit limits");
+        let capped = match regression {
+            ToolRegressionConfig::Callgrind(config) => {
+                !config.hard_limits.is_empty() || !config.soft_limits.is_empty()
+            }
+            ToolRegressionConfig::Perf(config) => {
+                !config.hard_limits.is_empty() || !config.soft_limits.is_empty()
+            }
+            _ => unreachable!("the standalone schema only permits Callgrind or perf"),
+        };
+        if !capped {
             if strict {
                 return Err(manifest_error(
                     &source,
-                    format!("{scope} requires a positive callgrind.hard_limits.Ir in check mode"),
+                    format!(
+                        "{scope} requires at least one {tool} hard or soft limit in check mode"
+                    ),
                 ));
             }
             uncapped.push(id.clone());
         }
-
+        requirements.insert(id.clone(), regression.clone());
         let program = settings
             .program
             .as_deref()
             .ok_or_else(|| manifest_error(&source, format!("{scope} is missing program")))?;
         let program = resolve_program(&source, &root, &scope, program, &settings.env)?;
-        let mut callgrind = ToolSpec::new(Tool::Callgrind);
-        callgrind.entry_point = Some(
-            settings
-                .callgrind
-                .entry_point
-                .map_or(EntryPoint::None, EntryPoint::Custom),
-        );
-        // An explicit empty regression configuration also avoids inventing relative limits for
-        // uncapped captures. Reviewed absolute limits always use the existing runner machinery.
-        callgrind.regression_config =
-            Some(ToolRegressionConfig::Callgrind(CallgrindRegressionConfig {
-                fail_fast: Some(false),
-                hard_limits: ir
-                    .map(|limit| (EventKind::Ir.into(), Limit::Int(limit)))
-                    .into_iter()
-                    .collect(),
-                soft_limits: Vec::new(),
-            }));
         let command = Command {
             args: settings
                 .args
@@ -284,7 +290,7 @@ pub(super) fn load(path: &Path, strict: bool) -> Result<Manifest, Error> {
                     enabled: Some(false),
                     ..Sandbox::default()
                 }),
-                tool_specs: ToolSpecs(vec![callgrind]),
+                tool_specs: ToolSpecs(vec![spec]),
                 ..BinaryBenchmarkConfig::default()
             },
             path: program,
@@ -308,7 +314,7 @@ pub(super) fn load(path: &Path, strict: bool) -> Result<Manifest, Error> {
         groups: BinaryBenchmarkGroups {
             command_line_args: Vec::new(),
             config: BinaryBenchmarkConfig::default(),
-            default_tool: Tool::Callgrind,
+            default_tool: tool,
             groups: vec![BinaryBenchmarkGroup {
                 binary_benchmarks: vec![BinaryBenchmark {
                     benches,
@@ -322,8 +328,10 @@ pub(super) fn load(path: &Path, strict: bool) -> Result<Manifest, Error> {
             has_teardown: false,
         },
         output_dir,
+        requirements,
         root,
         source,
+        tool,
         uncapped,
     })
 }
@@ -394,6 +402,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::api::{CallgrindRegressionConfig, EntryPoint, EventKind, Limit};
 
     #[test]
     fn bare_program_uses_declared_path_and_explicit_paths_do_not_require_existence() {
@@ -425,7 +434,7 @@ mod tests {
             load(&path, true)
                 .unwrap_err()
                 .to_string()
-                .contains("case 'case' requires a positive")
+                .contains("case 'case' requires at least one")
         );
     }
 
@@ -530,6 +539,22 @@ entry_point = "other_region"
     }
 
     #[test]
+    fn disabling_inherited_simulation_rejects_inherited_metric_limits() {
+        let (_dir, path) = write_manifest(
+            "schema_version = 1\n[defaults]\nprogram = \
+             './binary'\n[defaults.callgrind]\nbranch_sim = \
+             true\n[defaults.callgrind.hard_limits]\nBcm = 100\n[[cases]]\nid = \
+             'case'\n[cases.callgrind]\nbranch_sim = false\n",
+        );
+        assert!(
+            load(&path, true)
+                .unwrap_err()
+                .to_string()
+                .contains("branch_sim = true")
+        );
+    }
+
+    #[test]
     fn duplicate_ids_and_names_that_would_be_truncated_are_rejected() {
         let (_dir, path) = write_manifest(
             "schema_version = 1\n[defaults]\nprogram = './binary'\n[[cases]]\nid = \
@@ -567,6 +592,72 @@ entry_point = "other_region"
     }
 
     #[rstest]
+    #[case::callgrind("callgrind", "perf", "events = 'cycles:u'")]
+    #[case::perf("perf", "callgrind", "entry_point = 'measure'")]
+    fn inactive_tool_settings_fail(
+        #[case] tool: &str,
+        #[case] table: &str,
+        #[case] settings: &str,
+    ) {
+        let (_dir, path) = write_manifest(&format!(
+            "schema_version = 1\ntool = '{tool}'\n[[cases]]\nid = 'case'\nprogram = \
+             './binary'\n[cases.{table}]\n{settings}\n"
+        ));
+        assert!(
+            load(&path, false)
+                .unwrap_err()
+                .to_string()
+                .contains("requires tool")
+        );
+    }
+
+    #[rstest]
+    #[case::disabled_cache(
+        "cache_sim = false\n[cases.callgrind.hard_limits]\nEstimatedCycles = 10",
+        "cache_sim = true"
+    )]
+    #[case::disabled_branch("[cases.callgrind.hard_limits]\nBcm = 0", "branch_sim = true")]
+    #[case::disabled_bus("[cases.callgrind.hard_limits]\nGe = 0", "collect_bus = true")]
+    #[case::raw_args("args = ['--cache-sim=no']", "unknown field `args`")]
+    #[case::short_geometry("d1 = '32768,8'", "size,associativity,line_size")]
+    #[case::zero_associativity("d1 = '32768,0,64'", "size,associativity,line_size")]
+    #[case::invalid_line("d1 = '32768,8,3'", "size,associativity,line_size")]
+    #[case::fractional_sets("d1 = '32769,8,64'", "size,associativity,line_size")]
+    #[case::oversized_geometry("ll = '18446744073709551615,8,64'", "size,associativity,line_size")]
+    #[case::overflow_geometry(
+        "ll = '32768,18446744073709551615,64'",
+        "size,associativity,line_size"
+    )]
+    #[case::integer_rate(
+        "[cases.callgrind.hard_limits]\nD1MissRate = 5",
+        "requires a float rate"
+    )]
+    #[case::nan_hard(
+        "[cases.callgrind.hard_limits]\nD1MissRate = nan",
+        "finite nonnegative"
+    )]
+    #[case::infinite_hard(
+        "[cases.callgrind.hard_limits]\nD1MissRate = inf",
+        "finite nonnegative"
+    )]
+    #[case::percentage_hard(
+        "[cases.callgrind.hard_limits]\nIr = '3%'",
+        "did not match any variant"
+    )]
+    #[case::missing_percent("[cases.callgrind.soft_limits]\nIr = '3'", "finite percentage")]
+    #[case::nan_percent("[cases.callgrind.soft_limits]\nIr = 'NaN%'", "finite percentage")]
+    #[case::infinite_percent("[cases.callgrind.soft_limits]\nIr = 'inf%'", "finite percentage")]
+    #[case::numeric_percent("[cases.callgrind.soft_limits]\nIr = 3", "expected a string")]
+    fn invalid_callgrind_settings_fail(#[case] settings: &str, #[case] expected: &str) {
+        let (_dir, path) = write_manifest(&format!(
+            "schema_version = 1\n[[cases]]\nid = 'case'\nprogram = \
+             './binary'\n[cases.callgrind]\n{settings}\n"
+        ));
+        let error = load(&path, false).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[rstest]
     #[case::schema("schema_version = 2\ncases = []", "unsupported schema_version 2")]
     #[case::empty("schema_version = 1\ncases = []", "at least one case")]
     #[case::version_missing("cases = []", "schema_version")]
@@ -588,19 +679,20 @@ entry_point = "other_region"
     )]
     #[case::unknown_event(
         "schema_version = 1\n[[cases]]\nid = 'case'\n[cases.callgrind.hard_limits]\nIr_typo = 10",
-        "unknown field `Ir_typo`"
+        "unknown variant `Ir_typo`"
     )]
     #[case::unsupported_event(
-        "schema_version = 1\n[[cases]]\nid = 'case'\n[cases.callgrind.hard_limits]\nDr = 10",
-        "unknown field `Dr`"
+        "schema_version = 1\n[[cases]]\nid = 'case'\nprogram = \
+         './binary'\n[cases.callgrind.hard_limits]\nSysCount = 10\n",
+        "is not supported"
     )]
     #[case::float_limit(
         "schema_version = 1\n[[cases]]\nid = 'case'\n[cases.callgrind.hard_limits]\nIr = 1.5",
-        "invalid type"
+        "requires an integer count"
     )]
     #[case::negative_limit(
         "schema_version = 1\n[[cases]]\nid = 'case'\n[cases.callgrind.hard_limits]\nIr = -1",
-        "invalid value"
+        "finite nonnegative"
     )]
     #[case::zero_limit(
         "schema_version = 1\n[[cases]]\nid = 'case'\n[cases.callgrind.hard_limits]\nIr = 0",
@@ -648,6 +740,254 @@ entry_point = "other_region"
         let error = load(&path, false).unwrap_err().to_string();
         assert!(error.contains(diagnostic), "{error}");
         assert!(error.contains("perf guard.toml"), "{error}");
+    }
+
+    #[rstest]
+    #[case::empty_events("events = ' '", "must be nonempty")]
+    #[case::multiline_events("events = \"cycles\\ninstructions\"", "line breaks")]
+    #[case::sampling_unsupported("sample_duration_ms = 100", "unknown field `sample_duration_ms`")]
+    #[case::invalid_alpha("alpha = 1.0", "strictly between")]
+    #[case::nan_alpha("alpha = nan", "strictly between")]
+    #[case::invalid_running("min_pcnt_running = 101.0", "between 0 and 100")]
+    #[case::nan_running("min_pcnt_running = nan", "between 0 and 100")]
+    #[case::wildcard("[cases.perf.hard_limits]\n'cycles*' = 10", "exact metric")]
+    #[case::character_class("[cases.perf.hard_limits]\n'cycles[:/]u' = 10", "exact metric")]
+    #[case::negative_limit("[cases.perf.hard_limits]\n'cycles:u' = -1", "finite nonnegative")]
+    #[case::bad_percent("[cases.perf.soft_limits]\n'cycles:u' = 'ten%'", "finite percentage")]
+    #[case::unknown_unit(
+        "[cases.perf.hard_limits]\n 'task-clock' = { value = 2.0, unit = 'miliseconds' }",
+        "unknown unit"
+    )]
+    #[case::unknown_rate_unit(
+        "[cases.perf.hard_limits]\n 'metric' = { value = 2.0, unit = 'GB/tick' }",
+        "unknown unit"
+    )]
+    #[case::missing_unit(
+        "[cases.perf.hard_limits]\n 'task-clock' = { value = 2.0 }",
+        "did not match any variant"
+    )]
+    #[case::unknown_unit_field(
+        "[cases.perf.hard_limits]\n 'task-clock' = { value = 2.0, unit = 'ms', typo = true }",
+        "did not match any variant"
+    )]
+    #[case::negative_unit_value(
+        "[cases.perf.hard_limits]\n 'task-clock' = { value = -2.0, unit = 'ms' }",
+        "finite nonnegative"
+    )]
+    #[case::entry_point("entry_point = 'measure'", "unknown field `entry_point`")]
+    fn invalid_perf_settings_fail(#[case] settings: &str, #[case] expected: &str) {
+        let (_dir, path) = write_manifest(&format!(
+            "schema_version = 1\ntool = 'perf'\n[[cases]]\nid = 'case'\nprogram = \
+             './binary'\n[cases.perf]\n{settings}\n"
+        ));
+        let error = load(&path, false).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn metric_limits_merge_without_erasing_other_contracts() {
+        let (_dir, path) = write_manifest(
+            r#"
+schema_version = 1
+[defaults]
+program = "./binary"
+[defaults.callgrind]
+entry_point = "measure"
+branch_sim = true
+collect_bus = true
+i1 = "32768,8,64"
+d1 = "32768,8,64"
+ll = "8388608,16,64"
+[defaults.callgrind.hard_limits]
+Ir = 1000
+EstimatedCycles = 2000
+Ge = 0
+[defaults.callgrind.soft_limits]
+EstimatedCycles = "3%"
+RamHits = "5%"
+[[cases]]
+id = "case"
+[cases.callgrind.hard_limits]
+EstimatedCycles = 1500
+DLmr = 0
+Bcm = 10
+[cases.callgrind.soft_limits]
+EstimatedCycles = "2%"
+"#,
+        );
+        let manifest = load(&path, true).unwrap();
+        assert_eq!(manifest.tool, Tool::Callgrind);
+        let spec = &command(&manifest, 0).config.tool_specs.0[0];
+        assert_eq!(spec.entry_point, Some(EntryPoint::Custom("measure".into())));
+        assert_eq!(
+            spec.raw_tool_args.as_slice(),
+            [
+                "--branch-sim=yes",
+                "--collect-bus=yes",
+                "--I1=32768,8,64",
+                "--D1=32768,8,64",
+                "--LL=8388608,16,64"
+            ]
+        );
+        let ToolRegressionConfig::Callgrind(regression) = &manifest.requirements["case"] else {
+            panic!("expected Callgrind requirements");
+        };
+        assert_eq!(
+            regression.hard_limits,
+            [
+                (EventKind::Ir.into(), Limit::Int(1000)),
+                (EventKind::DLmr.into(), Limit::Int(0)),
+                (EventKind::EstimatedCycles.into(), Limit::Int(1500)),
+                (EventKind::Ge.into(), Limit::Int(0)),
+                (EventKind::Bcm.into(), Limit::Int(10)),
+            ]
+        );
+        assert_eq!(
+            regression.soft_limits,
+            [
+                (EventKind::RamHits.into(), 5.0),
+                (EventKind::EstimatedCycles.into(), 2.0)
+            ]
+        );
+        assert_eq!(
+            spec.regression_config.as_ref().unwrap(),
+            &manifest.requirements["case"]
+        );
+    }
+
+    #[test]
+    fn perf_manifest_uses_one_native_direct_run_and_inherited_limits() {
+        use crate::api::{PerfRunMode, ToolSpecOptions};
+
+        let (_dir, path) = write_manifest(
+            r#"
+schema_version = 1
+tool = "perf"
+[defaults]
+program = "./binary"
+[defaults.perf]
+events = "instructions:u,cycles:u,task-clock"
+alpha = 0.01
+min_pcnt_running = 95.0
+[defaults.perf.hard_limits]
+"cycles:u" = 50000
+"task-clock" = { value = 0.5, unit = "ms" }
+[defaults.perf.soft_limits]
+"instructions:u" = "2%"
+[[cases]]
+id = "case"
+[cases.perf.hard_limits]
+"cycles:u" = 40000
+[cases.perf.soft_limits]
+"task-clock" = "5%"
+"#,
+        );
+        let manifest = load(&path, true).unwrap();
+        assert_eq!(manifest.tool, Tool::Perf);
+        assert_eq!(manifest.groups.default_tool, Tool::Perf);
+        assert_eq!(
+            command(&manifest, 0).config.exit_with,
+            Some(ExitWith::Code(0))
+        );
+        let spec = &command(&manifest, 0).config.tool_specs.0[0];
+        assert_eq!(spec.entry_point, Some(EntryPoint::None));
+        let ToolSpecOptions::Perf(options) = &spec.options else {
+            panic!("expected Perf options");
+        };
+        assert_eq!(
+            options.events,
+            Some(vec!["instructions:u,cycles:u,task-clock".into()])
+        );
+        assert_eq!(options.run_mode, Some(PerfRunMode::Direct));
+        assert_eq!(options.record, Some(false));
+        assert_eq!(options.sample_duration, None);
+        assert_eq!(options.alpha, Some(0.01));
+        assert_eq!(options.min_pcnt_running, Some(95.0));
+        let ToolRegressionConfig::Perf(regression) = &manifest.requirements["case"] else {
+            panic!("expected Perf requirements");
+        };
+        assert_eq!(
+            regression.hard_limits,
+            [
+                ("cycles:u".into(), None, Limit::Int(40000)),
+                (
+                    "task-clock".into(),
+                    Some(crate::api::Unit::Milliseconds),
+                    Limit::Float(0.5)
+                ),
+            ]
+        );
+        assert_eq!(
+            regression.soft_limits,
+            [("instructions:u".into(), 2.0), ("task-clock".into(), 5.0),]
+        );
+    }
+
+    #[rstest]
+    #[case::microseconds_below(500.0, crate::api::Unit::Microseconds, false)]
+    #[case::milliseconds_below(1.5, crate::api::Unit::Milliseconds, false)]
+    #[case::microseconds_above(2500.0, crate::api::Unit::Microseconds, true)]
+    #[case::seconds_above(0.003, crate::api::Unit::Seconds, true)]
+    fn perf_time_caps_keep_their_meaning_after_unit_normalization(
+        #[case] value: f64,
+        #[case] unit: crate::api::Unit,
+        #[case] regressed: bool,
+    ) {
+        use either_or_both::EitherOrBoth;
+        use indexmap::IndexMap;
+
+        use crate::api::PerfMetric;
+        use crate::metrics::model::{MetricResult, MetricResults, PerfStats, StatisticalMetric};
+        use crate::runner::perf::regression::PerfRegressionConfig as NativePerfRegression;
+        use crate::runner::tool::regression::RegressionConfig;
+
+        let (_dir, path) = write_manifest(
+            "schema_version = 1\ntool = 'perf'\n[[cases]]\nid = 'case'\nprogram = \
+             './binary'\n[cases.perf.hard_limits]\n 'task-clock' = { value = 2.0, unit = 'ms' }\n",
+        );
+        let manifest = load(&path, true).unwrap();
+        let ToolRegressionConfig::Perf(config) = &manifest.requirements["case"] else {
+            panic!("expected Perf requirements");
+        };
+        let config = NativePerfRegression::try_from(config.clone()).unwrap();
+        let metrics = MetricResults(IndexMap::from_iter([(
+            PerfMetric("task-clock".into()),
+            MetricResult::new(EitherOrBoth::Left(StatisticalMetric::new(
+                value,
+                PerfStats::default(),
+                unit,
+            ))),
+        )]));
+        assert_eq!(!config.check(&metrics).is_empty(), regressed);
+    }
+
+    #[rstest]
+    #[case::default("", Some(ExitWith::Code(0)))]
+    #[case::explicit_success("expected_exit = 0", Some(ExitWith::Code(0)))]
+    #[case::explicit_failure("expected_exit = 7", Some(ExitWith::Code(7)))]
+    fn perf_unsampled_exit_expectations_are_preserved(
+        #[case] setting: &str,
+        #[case] expected: Option<ExitWith>,
+    ) {
+        let (_dir, path) = write_manifest(&format!(
+            "schema_version = 1\ntool = 'perf'\n[[cases]]\nid = 'case'\nprogram = \
+             './binary'\n{setting}\n"
+        ));
+        let manifest = load(&path, false).unwrap();
+        assert_eq!(command(&manifest, 0).config.exit_with, expected);
+    }
+
+    #[rstest]
+    #[case::misses("[cases.callgrind.hard_limits]\nDLmr = 0")]
+    #[case::rate("[cases.callgrind.hard_limits]\nD1MissRate = 5.0")]
+    #[case::percentage("[cases.callgrind.soft_limits]\nEstimatedCycles = '3%'")]
+    #[case::lower_percentage("[cases.callgrind.soft_limits]\nL1HitRate = '-5%'")]
+    fn strict_mode_accepts_non_ir_contracts(#[case] limits: &str) {
+        let (_dir, path) = write_manifest(&format!(
+            "schema_version = 1\n[[cases]]\nid = 'case'\nprogram = './binary'\n{limits}\n"
+        ));
+        let manifest = load(&path, true).unwrap();
+        assert_eq!(manifest.uncapped, Vec::<String>::new());
     }
 
     #[rstest]

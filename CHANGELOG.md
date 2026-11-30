@@ -41,10 +41,14 @@ and this project adheres to
 
 - Standalone `gungraun-runner run --config PATH` and `check --config PATH`
   commands for versioned TOML binary benchmarks without a consumer Rust/Cargo
-  harness. They reuse the existing Callgrind runner, profiles, summaries, and
-  absolute instruction limits. Strict checks require a positive `Ir` cap and a
-  nonzero current measurement for every declared case; capture mode identifies
-  uncapped cases explicitly.
+  harness. They reuse existing Callgrind and native Linux perf execution,
+  profiles, summaries, and regression checks. Callgrind supports multiple
+  absolute event limits, percentage limits against explicit named baselines, and
+  typed cache/branch/bus simulation settings. Strict checks require limits and
+  complete current measurements for every declared case, rejecting missing
+  metrics or references. `run --save-baseline` explicitly captures references;
+  `check --baseline` always measures fresh execution. Existing `Ir` manifests
+  remain compatible; capture mode identifies uncapped cases explicitly.
 
 ### Fixed
 

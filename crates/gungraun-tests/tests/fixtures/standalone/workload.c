@@ -84,8 +84,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "context") == 0) {
         check_context(argc, argv);
     }
-    uint64_t result = guard_region(32);
-    assert(result == 1520);
+    unsigned count = strcmp(mode, "more") == 0 ? 64 : 32;
+    uint64_t result = guard_region(count);
+    assert(result == (uint64_t)count * (3 * count - 1) / 2);
     if (strcmp(mode, "fail") == 0) {
         return 9;
     }

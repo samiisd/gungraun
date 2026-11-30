@@ -3,9 +3,9 @@
 # Standalone C example
 
 This directory is a complete non-Rust consumer: a C workload, its CMake build,
-and a TOML benchmark manifest. It needs a `gungraun-runner` build containing the
+and TOML benchmark manifests. It needs a `gungraun-runner` build containing the
 standalone commands and a supported Valgrind installation. Published upstream
-`0.20.0` binaries do not contain these commands.
+`0.20.1` binaries do not contain these commands.
 
 From this directory, with that runner in `PATH`:
 
@@ -31,11 +31,11 @@ instruction count; it does not divide by either number. In a C++ program, use
 `extern "C"` for a similarly simple symbol name and keep the function from being
 inlined or stripped.
 
-The generous example caps demonstrate enforcement; they are not suggested limits
-for another program. Remove the two `hard_limits` tables to try uncapped
-capture. `run` identifies the uncapped cases; `check` rejects that manifest
-before execution. Setting a cap to `1` demonstrates an exceeded-limit failure.
-Neither command changes the manifest.
+The generous instruction, estimated-cycle, and simulated-RAM caps demonstrate
+enforcement; they are not suggested limits for another program. Remove the two
+`hard_limits` tables to try uncapped capture. `run` identifies the uncapped
+cases; `check` rejects that manifest before execution. Setting a cap to `1`
+demonstrates an exceeded-limit failure. Neither command changes the manifest.
 
 Profiles, logs, and native `summary.json` files for parsed measurements are
 written below `target/gungraun/standalone/cases`. They remain available after a
@@ -49,6 +49,33 @@ directory, and output paths, so invocation from another directory also works:
 ```shell
 gungraun-runner check --config /absolute/path/to/standalone/perf-guard.toml
 ```
+
+## Relative limits and native capture
+
+The relative-limit example uses an explicitly saved reference:
+
+```shell
+gungraun-runner run --config perf-guard-relative.toml --save-baseline reviewed
+gungraun-runner check --config perf-guard-relative.toml --baseline reviewed
+```
+
+The check executes the workload again. It fails if the named reference is
+missing; it never treats a saved measurement as fresh execution. Capturing a
+reference is an explicit review step. Keep the output tree with the reference.
+Cache counts may vary with address layout even with fixed cache geometry; these
+example percentages are not validated tolerances for every host or compiler.
+
+On Linux with suitable perf permissions, capture actual hardware counters:
+
+```shell
+gungraun-runner run --config perf-native.toml
+```
+
+This native example intentionally has no limits: use its output to establish
+hardware-specific contracts before using `check`. It measures the entire
+program, including input preparation and result validation, so it is not
+comparable to the Callgrind region. It demonstrates frontend configuration, not
+a recommended native microbenchmark for a tiny sum.
 
 See the [standalone guide] for the schema, installation, CI, failure contract,
 and a migration example.

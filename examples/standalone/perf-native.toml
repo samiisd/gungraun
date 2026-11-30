@@ -1,0 +1,16 @@
+# Native whole-process capture: includes startup, fixture construction, and checks.
+# This deliberately has no sample application-specific performance contract.
+schema_version = 1
+tool = "perf"
+output_dir = "target/gungraun-native"
+
+[defaults]
+program = "build/workload"
+cwd = "."
+
+[defaults.perf]
+events = "instructions:u,cycles:u"
+
+[[cases]]
+id = "Sum.1000.Native"
+args = ["1000"]

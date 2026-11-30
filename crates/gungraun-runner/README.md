@@ -41,12 +41,26 @@ gungraun-runner check --config perf-guard.toml
 ```
 
 `run` captures measurements and identifies uncapped cases. `check` requires
-reviewed positive absolute instruction limits and valid current results for
-every declared case. Both commands use the existing binary benchmark engine,
-Callgrind parser, limit evaluation, profiles, and summaries.
+reviewed limits and complete current results for every declared case. The
+frontend supports Callgrind instruction/cache/branch metrics and native Linux
+perf through the existing execution, parsing, regression, and summary engines.
+Existing instruction-only manifests remain compatible.
+
+Use absolute limits without a reference, or capture an explicit named reference
+and compare fresh measurements with percentage limits:
+
+```shell
+gungraun-runner run --config perf-guard.toml --save-baseline reviewed
+gungraun-runner check --config perf-guard.toml --baseline reviewed
+```
+
+Checks cannot save or replay baselines. Missing required metrics and references
+fail rather than silently weakening a guard. Native perf measures the whole
+process and needs hardware-specific references; it is separate from Callgrind's
+simulated execution.
 
 See the [standalone guide] and [C/CMake example]. The published upstream
-`0.20.0` runner does not include these commands; use a build containing this
+`0.20.1` runner does not include these commands; use a build containing this
 feature. Existing Rust/Cargo benchmark invocation remains unchanged.
 
 [standalone guide]: ../../docs/src/benchmarks/binary_benchmarks/standalone.md

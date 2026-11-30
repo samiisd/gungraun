@@ -1809,11 +1809,11 @@ pub(crate) fn print_standalone_status(
 ) {
     match (strict, complete) {
         (true, false) => {
-            eprintln!("Checking all {cases} declared cases against reviewed absolute Ir limits");
+            eprintln!("Checking all {cases} declared cases against their configured metric limits");
         }
         (true, true) => eprintln!(
-            "Guard passed: all {cases} cases have valid current measurements within their Ir \
-             limits"
+            "Guard passed: all {cases} cases have valid current measurements within their \
+             configured limits"
         ),
         (false, false) => {
             eprintln!("Capture mode: measurements only; this is not an enforced guard");

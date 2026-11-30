@@ -1,0 +1,22 @@
+# Explicit reference workflow; thresholds are examples, not approved application limits.
+schema_version = 1
+output_dir = "target/gungraun-relative"
+
+[defaults]
+program = "build/workload"
+cwd = "."
+
+[defaults.callgrind]
+entry_point = "gungraun_example_region"
+
+[defaults.callgrind.soft_limits]
+EstimatedCycles = "3%"
+RamHits = "5%"
+
+[[cases]]
+id = "Sum.32"
+args = ["32"]
+
+[[cases]]
+id = "Sum.1000"
+args = ["1000"]
